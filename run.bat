@@ -12,12 +12,27 @@ if errorlevel 1 (
   exit /b 1
 )
 if not exist out mkdir out
-javac -encoding UTF-8 -d out MorseCodeTranslator.java
+if not exist lib\sqlite-jdbc-3.54.1.0.jar (
+  echo SQLite driver is missing. Re-download the complete project folder.
+  pause
+  exit /b 1
+)
+if not exist lib\slf4j-api-1.7.36.jar (
+  echo SQLite logging libraries are missing. Re-download the complete project folder.
+  pause
+  exit /b 1
+)
+if not exist lib\slf4j-nop-1.7.36.jar (
+  echo SQLite logging libraries are missing. Re-download the complete project folder.
+  pause
+  exit /b 1
+)
+javac -encoding UTF-8 -sourcepath src\main\java -d out src\main\java\com\morsestudio\MorseStudio.java
 if errorlevel 1 (
   echo.
   echo Could not build the translator. Install a Java JDK 17 or newer and try again.
   pause
   exit /b 1
 )
-java -cp out MorseCodeTranslator
+java -cp "out;lib\sqlite-jdbc-3.54.1.0.jar;lib\slf4j-api-1.7.36.jar;lib\slf4j-nop-1.7.36.jar" com.morsestudio.MorseStudio
 if errorlevel 1 pause

@@ -1,61 +1,41 @@
+package com.morsestudio.ui;
+
+import com.morsestudio.core.MorseAlphabet;
+import com.morsestudio.core.MorseCodec;
+import com.morsestudio.core.TranslationResult;
+import com.morsestudio.data.LocalDatabase;
+import com.morsestudio.history.TranslationHistory;
+import com.morsestudio.model.Direction;
+import com.morsestudio.model.TranslationRecord;
+import com.morsestudio.model.UserAccount;
+import com.morsestudio.model.UserRole;
+import com.morsestudio.model.UserSettings;
+import com.morsestudio.playback.MorsePlayer;
+import com.morsestudio.playback.PlaybackSettings;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
-import javax.sound.sampled.AudioFormat;
-import javax.sound.sampled.AudioSystem;
-import javax.sound.sampled.SourceDataLine;
+import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.ActionEvent;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Deque;
-import java.util.LinkedHashMap;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
-/** A self-contained desktop Morse code translator. */
-public final class MorseCodeTranslator extends JFrame {
-    private static final Color BACKGROUND = new Color(15, 23, 37);
-    private static final Color SIDEBAR = new Color(18, 28, 44);
-    private static final Color CARD = new Color(25, 37, 56);
-    private static final Color CARD_LIGHT = new Color(31, 46, 67);
-    private static final Color BORDER = new Color(48, 64, 83);
-    private static final Color TEXT = new Color(237, 243, 250);
-    private static final Color MUTED = new Color(151, 167, 187);
-    private static final Color LIME = new Color(201, 241, 111);
-    private static final Color TEAL = new Color(93, 218, 204);
-    private static final Color WARNING = new Color(255, 197, 112);
+import static com.morsestudio.ui.Theme.*;
 
-    private static final Map<Character, String> TO_MORSE = new LinkedHashMap<>();
-    private static final Map<String, Character> TO_TEXT = new LinkedHashMap<>();
-    static {
-        String[][] entries = {
-            {"A", ".-"}, {"B", "-..."}, {"C", "-.-."}, {"D", "-.."}, {"E", "."}, {"F", "..-."},
-            {"G", "--."}, {"H", "...."}, {"I", ".."}, {"J", ".---"}, {"K", "-.-"}, {"L", ".-.."},
-            {"M", "--"}, {"N", "-."}, {"O", "---"}, {"P", ".--."}, {"Q", "--.-"}, {"R", ".-."},
-            {"S", "..."}, {"T", "-"}, {"U", "..-"}, {"V", "...-"}, {"W", ".--"}, {"X", "-..-"},
-            {"Y", "-.--"}, {"Z", "--.."}, {"0", "-----"}, {"1", ".----"}, {"2", "..---"},
-            {"3", "...--"}, {"4", "....-"}, {"5", "....."}, {"6", "-...."}, {"7", "--..."},
-            {"8", "---.."}, {"9", "----."}, {".", ".-.-.-"}, {",", "--..--"}, {"?", "..--.."},
-            {"'", ".----."}, {"!", "-.-.--"}, {"/", "-..-."}, {"(", "-.--."}, {")", "-.--.-"},
-            {"&", ".-..."}, {":", "---..."}, {";", "-.-.-."}, {"=", "-...-"}, {"+", ".-.-."},
-            {"-", "-....-"}, {"_", "..--.-"}, {"\"", ".-..-."}, {"$", "...-..-"}, {"@", ".--.-."}
-        };
-        for (String[] entry : entries) {
-            char symbol = entry[0].charAt(0);
-            TO_MORSE.put(symbol, entry[1]);
-            TO_TEXT.put(entry[1], symbol);
-        }
-    }
-
-    private enum Direction { TEXT_TO_MORSE, MORSE_TO_TEXT }
-    private record Translation(String input, String output, Direction direction, String time) {}
-
+/** Swing presentation and event wiring for Morse Studio. */
+public final class MorseStudioFrame extends JFrame {
     private final CardLayout pageLayout = new CardLayout();
-    private final JPanel pages = new JPanel(pageLayout);
+    private final FadePanel pages = new FadePanel(pageLayout);
     private final JTextArea inputArea = new JTextArea();
     private final JTextArea outputArea = new JTextArea();
     private final JLabel statusLabel = new JLabel("Ready when you are");
@@ -66,19 +46,40 @@ public final class MorseCodeTranslator extends JFrame {
     private final JLabel outputTitle = new JLabel();
     private final JButton textToMorseButton = new JButton("Text  →  Morse");
     private final JButton morseToTextButton = new JButton("Morse  →  Text");
-    private final Deque<Translation> history = new ArrayDeque<>();
+    private final LocalDatabase database;
+    private final UserAccount account;
+    private final Runnable onLogout;
+    private final TranslationHistory history;
+    private final MorsePlayer player = new MorsePlayer();
+    private final ExecutorService previewWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "morse-preview");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicLong previewRevision = new AtomicLong();
     private Direction direction = Direction.TEXT_TO_MORSE;
     private boolean soundEnabled = true;
     private boolean lightEnabled = true;
     private int speed = 2;
     private javax.swing.Timer previewTimer;
-    private volatile boolean stopPlayback;
     private JPanel historyList;
     private JLabel settingsSummary;
     private JPanel speedOptions;
+    private javax.swing.Timer lightAnimation;
+    private DefaultTableModel userTableModel;
+    private JTable userTable;
+    private List<UserAccount> visibleUsers = List.of();
 
-    public MorseCodeTranslator() {
+    public MorseStudioFrame(LocalDatabase database, UserAccount account, Runnable onLogout) throws SQLException {
         super("Morse Studio");
+        this.database = database;
+        this.account = account;
+        this.onLogout = onLogout;
+        this.history = new TranslationHistory(database, account.id());
+        UserSettings savedSettings = database.loadSettings(account.id());
+        soundEnabled = savedSettings.soundEnabled();
+        lightEnabled = savedSettings.lightEnabled();
+        speed = savedSettings.speed();
         setDefaultCloseOperation(WindowConstants.EXIT_ON_CLOSE);
         setMinimumSize(new Dimension(1030, 700));
         setSize(1240, 810);
@@ -91,8 +92,20 @@ public final class MorseCodeTranslator extends JFrame {
         pages.add(buildHistoryPage(), "history");
         pages.add(buildSettingsPage(), "settings");
         pages.add(buildReferencePage(), "reference");
+        if (account.role() == UserRole.ADMIN) pages.add(buildAdminPage(), "users");
+        pageLayout.show(pages, "translate");
+        pages.fadeIn();
         add(buildSidebar(), BorderLayout.WEST);
         add(buildMainArea(), BorderLayout.CENTER);
+        previewTimer = new javax.swing.Timer(85, e -> submitPreview());
+        previewTimer.setRepeats(false);
+        addWindowListener(new WindowAdapter() {
+            @Override public void windowClosed(WindowEvent e) {
+                player.close();
+                previewWorker.shutdownNow();
+            }
+        });
+        updateLabels();
         refreshTranslation();
     }
 
@@ -126,6 +139,10 @@ public final class MorseCodeTranslator extends JFrame {
         sidebar.add(Box.createVerticalStrut(7));
         sidebar.add(navButton("◷", "History", "history", false));
         sidebar.add(Box.createVerticalStrut(7));
+        if (account.role() == UserRole.ADMIN) {
+            sidebar.add(navButton("♙", "Accounts", "users", false));
+            sidebar.add(Box.createVerticalStrut(7));
+        }
         sidebar.add(navButton("⚙", "Settings", "settings", false));
         sidebar.add(Box.createVerticalStrut(7));
         sidebar.add(navButton("▦", "Morse chart", "reference", false));
@@ -170,14 +187,20 @@ public final class MorseCodeTranslator extends JFrame {
         titleBlock.add(title);
         top.add(titleBlock, BorderLayout.WEST);
 
+        JPanel accountActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 9, 0));
+        accountActions.setOpaque(false);
         JPanel profile = roundedPanel(CARD, 30);
-        profile.setLayout(new FlowLayout(FlowLayout.LEFT, 9, 7));
+        profile.setLayout(new FlowLayout(FlowLayout.LEFT, 8, 7));
         profile.setBorder(new EmptyBorder(3, 10, 3, 12));
         JLabel online = label("●", 10, TEAL, Font.BOLD);
-        JLabel offline = label("Ready offline", 11, TEXT, Font.BOLD);
+        JLabel identity = label(account.username() + "  ·  " + account.role().name(), 11, TEXT, Font.BOLD);
         profile.add(online);
-        profile.add(offline);
-        top.add(profile, BorderLayout.EAST);
+        profile.add(identity);
+        JButton signOut = textButton("Sign out");
+        signOut.addActionListener(e -> { dispose(); onLogout.run(); });
+        accountActions.add(profile);
+        accountActions.add(signOut);
+        top.add(accountActions, BorderLayout.EAST);
         main.add(top, BorderLayout.NORTH);
         main.add(pages, BorderLayout.CENTER);
         return main;
@@ -321,7 +344,7 @@ public final class MorseCodeTranslator extends JFrame {
             styleButton(save, false);
             copy.addActionListener(this::copyOutput);
             play.addActionListener(e -> playSignal());
-            save.addActionListener(e -> { saveToHistory(); statusLabel.setText("Saved to history"); });
+            save.addActionListener(e -> { if (saveToHistory()) statusLabel.setText("Saved to history"); });
             actions.add(copy);
             actions.add(play);
             actions.add(save);
@@ -337,9 +360,15 @@ public final class MorseCodeTranslator extends JFrame {
         page.setBorder(new EmptyBorder(28, 0, 0, 0));
         JPanel heading = new JPanel(new BorderLayout());
         heading.setOpaque(false);
-        heading.add(pageHeading("Recent translations", "Your latest 10 translations are kept in this session."), BorderLayout.WEST);
+        heading.add(pageHeading("Saved translations", "Your latest 50 translations are saved to your account."), BorderLayout.WEST);
         JButton clear = textButton("Clear history");
-        clear.addActionListener(e -> { history.clear(); refreshHistory(); });
+        clear.addActionListener(e -> {
+            int answer = JOptionPane.showConfirmDialog(this, "Clear your saved translation history?", "Clear history", JOptionPane.YES_NO_OPTION);
+            if (answer == JOptionPane.YES_OPTION) {
+                try { history.clear(); refreshHistory(); }
+                catch (SQLException failure) { showDatabaseError(failure); }
+            }
+        });
         heading.add(clear, BorderLayout.EAST);
         page.add(heading, BorderLayout.NORTH);
 
@@ -364,10 +393,10 @@ public final class MorseCodeTranslator extends JFrame {
         JPanel cards = new JPanel(new GridLayout(3, 1, 0, 13));
         cards.setOpaque(false);
         cards.add(settingCard("Sound effects", "Play a short tone for every dot and dash.", "Sound", () -> {
-            soundEnabled = !soundEnabled; refreshSettingsSummary();
+            soundEnabled = !soundEnabled; persistSettings(); refreshSettingsSummary();
         }));
         cards.add(settingCard("Signal light", "Flash the light while each signal is played.", "Light", () -> {
-            lightEnabled = !lightEnabled; refreshSettingsSummary(); updateLight(false);
+            lightEnabled = !lightEnabled; persistSettings(); refreshSettingsSummary(); updateLight(false);
         }));
 
         JPanel speedCard = roundedPanel(CARD, 19);
@@ -388,7 +417,7 @@ public final class MorseCodeTranslator extends JFrame {
             final int selected = i;
             JButton b = new JButton(speedNames[i - 1]);
             styleButton(b, speed == i);
-            b.addActionListener(e -> { speed = selected; refreshSettingsSummary(); });
+            b.addActionListener(e -> { speed = selected; persistSettings(); refreshSettingsSummary(); });
             speedOptions.add(b);
         }
         speedCard.add(speedOptions, BorderLayout.EAST);
@@ -398,6 +427,121 @@ public final class MorseCodeTranslator extends JFrame {
         page.add(settingsSummary, BorderLayout.SOUTH);
         refreshSettingsSummary();
         return page;
+    }
+
+    private JPanel buildAdminPage() {
+        JPanel page = new JPanel(new BorderLayout(0, 18));
+        page.setOpaque(false);
+        page.setBorder(new EmptyBorder(28, 0, 0, 0));
+        JPanel heading = new JPanel(new BorderLayout());
+        heading.setOpaque(false);
+        heading.add(pageHeading("Account management", "Create and manage local accounts on this computer."), BorderLayout.WEST);
+        JButton add = new JButton("＋  Add account");
+        styleButton(add, true);
+        add.addActionListener(e -> addAccount());
+        heading.add(add, BorderLayout.EAST);
+        page.add(heading, BorderLayout.NORTH);
+
+        userTableModel = new DefaultTableModel(new Object[]{"Username", "Role"}, 0) {
+            @Override public boolean isCellEditable(int row, int column) { return false; }
+        };
+        userTable = new JTable(userTableModel);
+        userTable.setRowHeight(38);
+        userTable.setFont(new Font("Segoe UI", Font.PLAIN, 12));
+        userTable.setForeground(TEXT);
+        userTable.setBackground(CARD);
+        userTable.setSelectionBackground(CARD_LIGHT);
+        userTable.setSelectionForeground(LIME);
+        userTable.setGridColor(BORDER);
+        userTable.setFillsViewportHeight(true);
+        userTable.getTableHeader().setFont(new Font("Segoe UI", Font.BOLD, 11));
+        userTable.getTableHeader().setForeground(MUTED);
+        userTable.getTableHeader().setBackground(CARD_LIGHT);
+        JScrollPane scroll = new JScrollPane(userTable);
+        scroll.setBorder(BorderFactory.createLineBorder(BORDER, 1, true));
+        scroll.getViewport().setBackground(CARD);
+        page.add(scroll, BorderLayout.CENTER);
+
+        JPanel footer = new JPanel(new BorderLayout());
+        footer.setOpaque(false);
+        footer.add(label("Each account has a private history and playback settings.", 11, MUTED, Font.PLAIN), BorderLayout.WEST);
+        JButton remove = textButton("Remove selected account");
+        remove.addActionListener(e -> removeSelectedAccount());
+        footer.add(remove, BorderLayout.EAST);
+        page.add(footer, BorderLayout.SOUTH);
+        refreshAdminUsers();
+        return page;
+    }
+
+    private void addAccount() {
+        JTextField username = new JTextField(18);
+        JPasswordField password = new JPasswordField(18);
+        JPasswordField confirmation = new JPasswordField(18);
+        JComboBox<UserRole> role = new JComboBox<>(UserRole.values());
+        role.setSelectedItem(UserRole.USER);
+        JPanel form = new JPanel(new GridLayout(0, 1, 0, 5));
+        form.add(new JLabel("Username"));
+        form.add(username);
+        form.add(new JLabel("Password (at least 8 characters)"));
+        form.add(password);
+        form.add(new JLabel("Confirm password"));
+        form.add(confirmation);
+        form.add(new JLabel("Role"));
+        form.add(role);
+        int choice = JOptionPane.showConfirmDialog(this, form, "Create local account", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) return;
+        char[] secret = password.getPassword();
+        char[] confirm = confirmation.getPassword();
+        try {
+            if (!Arrays.equals(secret, confirm)) throw new IllegalArgumentException("The passwords do not match.");
+            database.createUser(username.getText().trim(), secret, (UserRole) role.getSelectedItem());
+            secret = new char[0];
+            refreshAdminUsers();
+            JOptionPane.showMessageDialog(this, "Account created.", "Morse Studio", JOptionPane.INFORMATION_MESSAGE);
+        } catch (Exception failure) {
+            String message = failure instanceof IllegalArgumentException ? failure.getMessage()
+                    : failure instanceof SQLException && failure.getMessage() != null
+                    && failure.getMessage().toLowerCase().contains("unique")
+                    ? "That username is already taken." : "Could not create the account.";
+            JOptionPane.showMessageDialog(this, message, "Could not create account", JOptionPane.ERROR_MESSAGE);
+        } finally {
+            Arrays.fill(secret, '\0');
+            Arrays.fill(confirm, '\0');
+        }
+    }
+
+    private void removeSelectedAccount() {
+        int row = userTable.getSelectedRow();
+        if (row < 0 || row >= visibleUsers.size()) {
+            JOptionPane.showMessageDialog(this, "Select an account first.", "Morse Studio", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        UserAccount selected = visibleUsers.get(userTable.convertRowIndexToModel(row));
+        if (selected.id() == account.id()) {
+            JOptionPane.showMessageDialog(this, "You cannot remove the account you are using.", "Morse Studio", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        int choice = JOptionPane.showConfirmDialog(this,
+                "Remove " + selected.username() + " and their saved history? This cannot be undone.",
+                "Remove account", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (choice != JOptionPane.YES_OPTION) return;
+        try {
+            database.deleteUser(selected.id());
+            refreshAdminUsers();
+        } catch (SQLException failure) {
+            JOptionPane.showMessageDialog(this, failure.getMessage(), "Could not remove account", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void refreshAdminUsers() {
+        if (userTableModel == null) return;
+        try {
+            visibleUsers = database.users();
+            userTableModel.setRowCount(0);
+            for (UserAccount user : visibleUsers) userTableModel.addRow(new Object[]{user.username(), user.role().name()});
+        } catch (SQLException failure) {
+            showDatabaseError(failure);
+        }
     }
 
     private JPanel settingCard(String title, String description, String key, Runnable toggle) {
@@ -430,7 +574,7 @@ public final class MorseCodeTranslator extends JFrame {
         page.add(pageHeading("Morse code chart", "Letters, numbers and common punctuation at a glance."), BorderLayout.NORTH);
         JPanel grid = new JPanel(new GridLayout(0, 4, 8, 8));
         grid.setOpaque(false);
-        for (Map.Entry<Character, String> entry : TO_MORSE.entrySet()) {
+        for (Map.Entry<Character, String> entry : MorseAlphabet.entries().entrySet()) {
             JPanel cell = roundedPanel(CARD, 12);
             cell.setLayout(new BorderLayout());
             cell.setBorder(new EmptyBorder(9, 12, 9, 12));
@@ -461,8 +605,8 @@ public final class MorseCodeTranslator extends JFrame {
         row.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         row.addMouseListener(new java.awt.event.MouseAdapter() {
             @Override public void mouseClicked(java.awt.event.MouseEvent e) { showPage(page); }
-            @Override public void mouseEntered(java.awt.event.MouseEvent e) { if (!selected) row.setBackground(CARD); }
-            @Override public void mouseExited(java.awt.event.MouseEvent e) { if (!selected) row.setBackground(SIDEBAR); }
+            @Override public void mouseEntered(java.awt.event.MouseEvent e) { if (!selected) animateBackground(row, CARD); }
+            @Override public void mouseExited(java.awt.event.MouseEvent e) { if (!selected) animateBackground(row, SIDEBAR); }
         });
         row.setAlignmentX(Component.LEFT_ALIGNMENT);
         return row;
@@ -470,6 +614,8 @@ public final class MorseCodeTranslator extends JFrame {
 
     private void showPage(String page) {
         pageLayout.show(pages, page);
+        pages.fadeIn();
+        if ("users".equals(page)) refreshAdminUsers();
         pages.revalidate();
         pages.repaint();
     }
@@ -530,7 +676,9 @@ public final class MorseCodeTranslator extends JFrame {
         if (oldInput.isBlank()) {
             inputArea.setText("");
         } else {
-            String converted = direction == Direction.MORSE_TO_TEXT ? encode(oldInput).output : decode(oldInput).output;
+            String converted = direction == Direction.MORSE_TO_TEXT
+                ? MorseCodec.encode(oldInput).output()
+                : MorseCodec.decode(oldInput).output();
             inputArea.setText(converted);
         }
         styleButton(textToMorseButton, direction == Direction.TEXT_TO_MORSE);
@@ -556,67 +704,40 @@ public final class MorseCodeTranslator extends JFrame {
     }
 
     private void schedulePreview() {
-        if (previewTimer != null) previewTimer.stop();
-        previewTimer = new javax.swing.Timer(180, e -> refreshTranslation());
-        previewTimer.setRepeats(false);
-        previewTimer.start();
+        previewRevision.incrementAndGet();
+        previewTimer.restart();
     }
 
     private void refreshTranslation() {
+        long revision = previewRevision.incrementAndGet();
         String source = inputArea.getText();
-        Result result = direction == Direction.TEXT_TO_MORSE ? encode(source) : decode(source);
-        outputArea.setText(result.output);
-        statusLabel.setText(source.isBlank() ? "Ready when you are" : result.message);
+        Direction translationDirection = direction;
+        previewWorker.execute(() -> {
+            TranslationResult result = translate(source, translationDirection);
+            SwingUtilities.invokeLater(() -> applyPreview(revision, source, translationDirection, result));
+        });
     }
 
-    private Result encode(String source) {
-        StringBuilder result = new StringBuilder();
-        int unsupported = 0;
-        boolean previousWasWordBreak = true;
-        for (int i = 0; i < source.length(); i++) {
-            char c = source.charAt(i);
-            if (Character.isWhitespace(c)) {
-                if (result.length() > 0 && result.charAt(result.length() - 1) != '/') {
-                    trimTrailingSpace(result);
-                    result.append(" / ");
-                }
-                previousWasWordBreak = true;
-                continue;
-            }
-            String code = TO_MORSE.get(Character.toUpperCase(c));
-            if (code == null) { unsupported++; continue; }
-            if (result.length() > 0 && !previousWasWordBreak && result.charAt(result.length() - 1) != ' ') result.append(' ');
-            result.append(code);
-            previousWasWordBreak = false;
-        }
-        trimTrailingSpace(result);
-        if (result.length() > 0 && result.charAt(result.length() - 1) == '/') result.setLength(result.length() - 1);
-        trimTrailingSpace(result);
-        String message = unsupported > 0 ? unsupported + " unsupported character(s) skipped" : "Translation preview updated";
-        return new Result(result.toString(), message);
+    private void submitPreview() {
+        long revision = previewRevision.get();
+        String source = inputArea.getText();
+        Direction translationDirection = direction;
+        previewWorker.execute(() -> {
+            TranslationResult result = translate(source, translationDirection);
+            SwingUtilities.invokeLater(() -> applyPreview(revision, source, translationDirection, result));
+        });
     }
 
-    private Result decode(String source) {
-        StringBuilder result = new StringBuilder();
-        int invalid = 0;
-        String[] tokens = source.trim().split("\\s+");
-        for (String token : tokens) {
-            if (token.isEmpty()) continue;
-            if (token.equals("/")) {
-                if (result.length() > 0 && result.charAt(result.length() - 1) != ' ') result.append(' ');
-                continue;
-            }
-            if (!token.matches("[.-]+")) { invalid++; result.append('?'); continue; }
-            Character decoded = TO_TEXT.get(token);
-            if (decoded == null) { invalid++; result.append('?'); }
-            else result.append(decoded);
-        }
-        String message = invalid > 0 ? invalid + " unknown Morse sequence(s) shown as ?" : "Translation preview updated";
-        return new Result(result.toString().trim(), message);
+    private TranslationResult translate(String source, Direction translationDirection) {
+        return translationDirection == Direction.TEXT_TO_MORSE
+            ? MorseCodec.encode(source)
+            : MorseCodec.decode(source);
     }
 
-    private void trimTrailingSpace(StringBuilder value) {
-        while (value.length() > 0 && value.charAt(value.length() - 1) == ' ') value.setLength(value.length() - 1);
+    private void applyPreview(long revision, String source, Direction translationDirection, TranslationResult result) {
+        if (revision != previewRevision.get() || translationDirection != direction || !isDisplayable()) return;
+        outputArea.setText(result.output());
+        statusLabel.setText(source.isBlank() ? "Ready when you are" : result.message());
     }
 
     private void copyOutput(ActionEvent event) {
@@ -629,49 +750,60 @@ public final class MorseCodeTranslator extends JFrame {
         saveToHistory();
     }
 
-    private void saveToHistory() {
-        if (inputArea.getText().isBlank() || outputArea.getText().isBlank()) return;
-        history.addFirst(new Translation(inputArea.getText(), outputArea.getText(), direction,
-            java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))));
-        while (history.size() > 10) history.removeLast();
-        refreshHistory();
+    private boolean saveToHistory() {
+        if (inputArea.getText().isBlank() || outputArea.getText().isBlank()) return false;
+        try {
+            history.add(new TranslationRecord(inputArea.getText(), outputArea.getText(), direction,
+                java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))));
+            refreshHistory();
+            return true;
+        } catch (SQLException failure) {
+            showDatabaseError(failure);
+            return false;
+        }
     }
 
     private void refreshHistory() {
         if (historyList == null) return;
         historyList.removeAll();
-        if (history.isEmpty()) {
+        List<TranslationRecord> recent;
+        try {
+            recent = history.recent();
+        } catch (SQLException failure) {
+            showDatabaseError(failure);
+            recent = List.of();
+        }
+        if (recent.isEmpty()) {
             JPanel empty = roundedPanel(CARD, 18);
             empty.setLayout(new BorderLayout());
             empty.setBorder(new EmptyBorder(25, 22, 25, 22));
             empty.add(label("No translations yet. Copy an output to save it here.", 13, MUTED, Font.PLAIN), BorderLayout.CENTER);
             historyList.add(empty);
         } else {
-            int index = 0;
-            for (Translation item : history) {
+            for (TranslationRecord item : recent) {
                 JPanel row = roundedPanel(CARD, 16);
                 row.setLayout(new BorderLayout(16, 0));
                 row.setBorder(new EmptyBorder(15, 17, 15, 17));
                 JPanel main = new JPanel();
                 main.setOpaque(false);
                 main.setLayout(new BoxLayout(main, BoxLayout.Y_AXIS));
-                main.add(label(item.direction == Direction.TEXT_TO_MORSE ? "TEXT  →  MORSE" : "MORSE  →  TEXT", 9, TEAL, Font.BOLD));
+                main.add(label(item.direction() == Direction.TEXT_TO_MORSE ? "TEXT  →  MORSE" : "MORSE  →  TEXT", 9, TEAL, Font.BOLD));
                 main.add(Box.createVerticalStrut(6));
-                main.add(label(truncate(item.input, 46), 13, TEXT, Font.BOLD));
+                main.add(label(truncate(item.input(), 46), 13, TEXT, Font.BOLD));
                 main.add(Box.createVerticalStrut(4));
-                main.add(label(truncate(item.output, 58), 12, LIME, Font.PLAIN));
+                main.add(label(truncate(item.output(), 58), 12, LIME, Font.PLAIN));
                 row.add(main, BorderLayout.CENTER);
                 JPanel right = new JPanel();
                 right.setOpaque(false);
                 right.setLayout(new BoxLayout(right, BoxLayout.Y_AXIS));
-                right.add(label(item.time, 10, MUTED, Font.PLAIN));
+                right.add(label(item.time(), 10, MUTED, Font.PLAIN));
                 JButton restore = textButton("Use again ↗");
                 restore.addActionListener(e -> {
-                    direction = item.direction;
+                    direction = item.direction();
                     styleButton(textToMorseButton, direction == Direction.TEXT_TO_MORSE);
                     styleButton(morseToTextButton, direction == Direction.MORSE_TO_TEXT);
                     updateLabels();
-                    inputArea.setText(item.input);
+                    inputArea.setText(item.input());
                     showPage("translate");
                 });
                 right.add(Box.createVerticalStrut(7));
@@ -681,7 +813,6 @@ public final class MorseCodeTranslator extends JFrame {
                 row.setAlignmentX(Component.LEFT_ALIGNMENT);
                 historyList.add(row);
                 historyList.add(Box.createVerticalStrut(9));
-                index++;
             }
         }
         historyList.revalidate();
@@ -693,62 +824,57 @@ public final class MorseCodeTranslator extends JFrame {
     private void playSignal() {
         String code = outputArea.getText().trim();
         if (code.isEmpty()) { statusLabel.setText("Enter a message to play its signal"); return; }
-        stopPlayback = true;
-        Thread player = new Thread(() -> {
-            stopPlayback = false;
-            statusOnEdt("Playing signal…");
-            try {
-                for (int i = 0; i < code.length() && !stopPlayback; i++) {
-                    char c = code.charAt(i);
-                    if (c == '.' || c == '-') {
-                        int duration = (c == '.' ? 1 : 3) * (speed == 1 ? 300 : speed == 2 ? 180 : 90);
-                        SwingUtilities.invokeLater(() -> updateLight(true));
-                        if (soundEnabled) playTone(duration);
-                        Thread.sleep(duration);
-                        SwingUtilities.invokeLater(() -> updateLight(false));
-                        Thread.sleep(speed == 1 ? 300 : speed == 2 ? 180 : 90);
-                    } else if (c == '/') {
-                        Thread.sleep(speed == 1 ? 1000 : speed == 2 ? 600 : 300);
-                    }
-                }
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            } finally {
-                SwingUtilities.invokeLater(() -> { updateLight(false); statusLabel.setText(stopPlayback ? "Playback stopped" : "Playback complete"); });
+        int dotMillis = speed == 1 ? 300 : speed == 2 ? 180 : 90;
+        PlaybackSettings settings = new PlaybackSettings(soundEnabled, lightEnabled, dotMillis);
+        player.play(code, settings, new MorsePlayer.Listener() {
+            @Override public void onLight(boolean enabled) {
+                SwingUtilities.invokeLater(() -> updateLight(enabled));
             }
-        }, "morse-signal-player");
-        player.setDaemon(true);
-        player.start();
+            @Override public void onStatus(String message) {
+                SwingUtilities.invokeLater(() -> statusLabel.setText(message));
+            }
+        });
     }
 
     private void updateLight(boolean active) {
         boolean on = active && lightEnabled;
-        lightDot.setForeground(on ? LIME : new Color(89, 103, 123));
-        lightCard.setBackground(on ? new Color(43, 63, 58) : CARD);
-        lightCard.repaint();
+        Color targetCard = on ? new Color(43, 63, 58) : CARD;
+        Color targetDot = on ? LIME : new Color(89, 103, 123);
+        if (lightAnimation != null && lightAnimation.isRunning()) lightAnimation.stop();
+        Color startCard = lightCard.getBackground();
+        Color startDot = lightDot.getForeground();
+        int[] step = {0};
+        lightAnimation = new javax.swing.Timer(18, event -> {
+            step[0]++;
+            float progress = Math.min(1f, step[0] / 6f);
+            lightCard.setBackground(mix(startCard, targetCard, progress));
+            lightDot.setForeground(mix(startDot, targetDot, progress));
+            lightCard.repaint();
+            if (progress >= 1f) ((javax.swing.Timer) event.getSource()).stop();
+        });
+        lightAnimation.start();
     }
 
-    private void statusOnEdt(String text) { SwingUtilities.invokeLater(() -> statusLabel.setText(text)); }
+    private void animateBackground(JPanel panel, Color target) {
+        Object current = panel.getClientProperty("backgroundAnimation");
+        if (current instanceof javax.swing.Timer timer && timer.isRunning()) timer.stop();
+        Color start = panel.getBackground();
+        int[] step = {0};
+        javax.swing.Timer timer = new javax.swing.Timer(15, event -> {
+            step[0]++;
+            float progress = Math.min(1f, step[0] / 7f);
+            panel.setBackground(mix(start, target, progress));
+            if (progress >= 1f) ((javax.swing.Timer) event.getSource()).stop();
+        });
+        panel.putClientProperty("backgroundAnimation", timer);
+        timer.start();
+    }
 
-    private void playTone(int durationMs) {
-        float sampleRate = 8000f;
-        AudioFormat format = new AudioFormat(sampleRate, 8, 1, true, false);
-        SourceDataLine line = null;
-        try {
-            line = AudioSystem.getSourceDataLine(format);
-            line.open(format, (int) sampleRate / 4);
-            line.start();
-            byte[] samples = new byte[Math.max(1, (int) (sampleRate * durationMs / 1000))];
-            for (int i = 0; i < samples.length; i++) {
-                samples[i] = (byte) (Math.sin(2 * Math.PI * 660 * i / sampleRate) * 72);
-            }
-            line.write(samples, 0, samples.length);
-            line.drain();
-        } catch (Exception unavailable) {
-            Toolkit.getDefaultToolkit().beep();
-        } finally {
-            if (line != null) line.close();
-        }
+    private Color mix(Color from, Color to, float progress) {
+        int red = Math.round(from.getRed() + (to.getRed() - from.getRed()) * progress);
+        int green = Math.round(from.getGreen() + (to.getGreen() - from.getGreen()) * progress);
+        int blue = Math.round(from.getBlue() + (to.getBlue() - from.getBlue()) * progress);
+        return new Color(red, green, blue);
     }
 
     private void refreshSettingsSummary() {
@@ -762,33 +888,20 @@ public final class MorseCodeTranslator extends JFrame {
         }
     }
 
+    private void persistSettings() {
+        try {
+            database.saveSettings(account.id(), new UserSettings(soundEnabled, lightEnabled, speed));
+        } catch (SQLException failure) {
+            showDatabaseError(failure);
+        }
+    }
+
+    private void showDatabaseError(Exception failure) {
+        JOptionPane.showMessageDialog(this,
+                "Could not save local data. Please try again.\n" + failure.getMessage(),
+                "Local database error", JOptionPane.ERROR_MESSAGE);
+    }
+
     private String onOff(boolean enabled) { return enabled ? "on" : "off"; }
 
-    private record Result(String output, String message) {}
-
-    private static final class RoundedPanel extends JPanel {
-        private final Color color;
-        private final int radius;
-        RoundedPanel(Color color, int radius) {
-            this.color = color;
-            this.radius = radius;
-            setOpaque(false);
-        }
-        @Override protected void paintComponent(Graphics graphics) {
-            Graphics2D g = (Graphics2D) graphics.create();
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g.setColor(color);
-            g.fillRoundRect(0, 0, getWidth(), getHeight(), radius, radius);
-            g.dispose();
-            super.paintComponent(graphics);
-        }
-    }
-
-    public static void main(String[] args) {
-        SwingUtilities.invokeLater(() -> {
-            try { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()); }
-            catch (Exception ignored) { }
-            new MorseCodeTranslator().setVisible(true);
-        });
-    }
 }
